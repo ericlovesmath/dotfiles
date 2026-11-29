@@ -5,63 +5,39 @@
 # - Adds headers and captions, converting to common formats
 # - Previews images to allow quick selection of images
 
-# Validate import of environment variables
+set -u
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
 source "$HOME/dotfiles/scripts/.env"
 
 : "${IMMICH_ENDPOINT:? "IMMICH_ENDPOINT is not set"}"
 : "${IMMICH_APIKEY:? "IMMICH_APIKEY is not set"}"
 : "${JOURNAL_FOLDER:? "JOURNAL_FOLDER is not set"}"
 
-JOURNAL_FILE="$JOURNAL_FOLDER/journal.md"
-DAYS_RANGE=0 # Default range
+readonly JOURNAL_FILE="$JOURNAL_FOLDER/journal.md"
+readonly IMGS_FOLDER="$JOURNAL_FOLDER/imgs"
+readonly PREFETCH_JOBS=8 # Max parallel preview downloads
+DAYS_RANGE=0             # Date search range, override with -d
 
-show_help() {
-    echo "Usage: journal [FLAGS]"
-    echo ""
-    echo "FLAGS:"
-    echo "  -o       Quick open the journal in Neovim and exit"
-    echo "  -l       Print last 5 days logged in journal and exit"
-    echo "  -d DAYS  Set the date search range in days (default: $DAYS_RANGE)"
-    echo "  -h       Show this help message"
-}
+# --------------------------------------------------------------------------
+# Session state
+# --------------------------------------------------------------------------
 
-while getopts "lod:h" opt; do
-    case "$opt" in
-    l)
-        cat "$JOURNAL_FILE" |
-            rg "^# " |
-            tail -n 5 |
-            cut -c 3- |
-            tac |
-            while read -r entry_date; do
-                seconds_diff=$(($(date +%s) - $(date -ud "$entry_date" +%s)))
-                date_diff=$((seconds_diff / 86400 - 1))
-                echo "$entry_date (-$date_diff days)"
-            done
-        exit 0
-        ;;
-    o)
-        cd "$JOURNAL_FOLDER" || exit 1
-        nvim "$JOURNAL_FILE" +"norm G"
-        exit 0
-        ;;
-    d) DAYS_RANGE=$OPTARG ;;
-    h)
-        show_help
-        exit 0
-        ;;
-    *)
-        show_help
-        exit 1
-        ;;
-    esac
-done
-
-shopt -s nocaseglob
-mkdir -p "$JOURNAL_FOLDER/imgs"
 TMP_DIR=$(mktemp -d -t immich_journal_XXXXXX)
-trap 'rm -rf "$TMP_DIR"' EXIT
+readonly TMP_DIR
+readonly ENTRY_FILE="$TMP_DIR/entry.md" # Entry buffer, committed at the end
+BG_PIDS=()                              # In-flight background save jobs
+SAVED_DESTS=()                          # Files those jobs are producing
+PREVIEW_PID=""                          # Currently displayed feh/mpv process
 
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+# curl wrapper with immich auth; pass any extra curl args
 immich() {
     curl \
         -H "x-api-key: $IMMICH_APIKEY" \
@@ -70,89 +46,314 @@ immich() {
         "$@"
 }
 
-download_from_immich() {
-    local DATE=$1
+# Download an asset sub-path to a file, failing hard on HTTP errors so
+# error bodies never masquerade as media files.
+# Usage: api_get "<uuid>/original" /path/to/output
+api_get() {
+    immich -sfX GET "$IMMICH_ENDPOINT/assets/$1" -o "$2"
+}
 
-    if [[ -z "$DATE" ]]; then
-        echo "Error: No date provided. Usage: download_from_immich YYYY_MM_DD"
+# "some_label-name" -> "Some Label Name"
+title_case() {
+    awk '{for (i = 1; i <= NF; i++) $i = toupper(substr($i,1,1)) tolower(substr($i,2))} 1' \
+        <<<"${1//[_-]/ }"
+}
+
+usage() {
+    cat <<EOF
+Usage: journal [FLAGS]
+
+FLAGS:
+  -o       Quick open the journal in Neovim and exit
+  -l       Print last 5 days logged in journal and exit
+  -d DAYS  Set the date search range in days (default: $DAYS_RANGE)
+  -h       Show this help message
+EOF
+}
+
+open_journal() {
+    cd "$JOURNAL_FOLDER" || exit 1
+    exec nvim "$JOURNAL_FILE" +"norm G"
+}
+
+list_recent_entries() {
+    local entry_date seconds_diff days_ago
+    rg "^# " "$JOURNAL_FILE" |
+        tail -n 5 |
+        cut -c 3- |
+        tac |
+        while read -r entry_date; do
+            seconds_diff=$(($(date +%s) - $(date -ud "$entry_date" +%s)))
+            days_ago=$((seconds_diff / 86400 - 1))
+            echo "$entry_date (-$days_ago days)"
+        done
+}
+
+# --------------------------------------------------------------------------
+# Cleanup / interrupt handling
+# --------------------------------------------------------------------------
+
+cleanup() {
+    # Clear leftover .partial files from interrupted saves, then the tmp dir.
+    # Completed saves were already mv'd into place, so this never touches them.
+    rm -f "$IMGS_FOLDER"/.*.partial 2>/dev/null
+    rm -rf "$TMP_DIR"
+}
+
+on_interrupt() {
+    echo -e "\nInterrupted -- abandoning this entry (journal.md untouched)"
+    # Background jobs started in a script ignore SIGINT, so kill explicitly
+    ((${#BG_PIDS[@]} > 0)) && kill "${BG_PIDS[@]}" 2>/dev/null
+    exit 130
+}
+
+trap cleanup EXIT
+trap on_interrupt INT TERM
+
+# --------------------------------------------------------------------------
+# Asset fetching
+# --------------------------------------------------------------------------
+
+# Print "uuid type original_filename" for every asset taken on the given
+# date (+/- DAYS_RANGE days)
+search_assets() {
+    local dashed_date=$1
+    local start end
+
+    start=$(date -d "$dashed_date 00:00:00 $DAYS_RANGE days ago" -Is)
+    end=$(date -d "$dashed_date 23:59:59 $DAYS_RANGE days" -Is)
+
+    immich \
+        -sX POST "$IMMICH_ENDPOINT/search/metadata" \
+        -d "{
+          \"takenAfter\": \"${start}\",
+          \"takenBefore\": \"${end}\",
+          \"size\": 100
+        }" |
+        jq -r '.assets.items[] | "\(.id) \(.type) \(.originalFileName)"'
+}
+
+# Download all previews in parallel, PREFETCH_JOBS at a time: thumbnails
+# (~100KB) for images, originals for videos so playback is local. Blocks
+# until every download is done.
+prefetch_previews() {
+    local assets=$1
+    local uuid type _ active=0
+
+    echo "Prefetching previews..."
+    while read -r uuid type _; do
+        if [[ "$type" == "IMAGE" ]]; then
+            (
+                if api_get "$uuid/thumbnail?size=preview" "$TMP_DIR/$uuid.thumb"; then
+                    magick "$TMP_DIR/$uuid.thumb" "$TMP_DIR/$uuid.jpg" &&
+                        rm -f "$TMP_DIR/$uuid.thumb"
+                else
+                    api_get "$uuid/original" "$TMP_DIR/$uuid.orig" &&
+                        magick "$TMP_DIR/$uuid.orig" "$TMP_DIR/$uuid.jpg" &&
+                        rm -f "$TMP_DIR/$uuid.orig"
+                fi
+            ) &
+        else
+            api_get "$uuid/original" "$TMP_DIR/$uuid.orig" &
+        fi
+        ((active++))
+        if ((active >= PREFETCH_JOBS)); then
+            wait -n
+            ((active--))
+        fi
+    done <<<"$assets"
+    wait
+}
+
+# --------------------------------------------------------------------------
+# Previewing (each sets PREVIEW_PID to the viewer process)
+# --------------------------------------------------------------------------
+
+preview_image() {
+    local uuid=$1
+    local thumb="$TMP_DIR/$uuid.jpg"
+
+    if [[ ! -s "$thumb" ]]; then
+        if api_get "$uuid/thumbnail?size=preview" "$TMP_DIR/$uuid.thumb"; then
+            magick "$TMP_DIR/$uuid.thumb" "$thumb" && rm -f "$TMP_DIR/$uuid.thumb"
+        else
+            # Thumbnail hasn't been generated by Immich yet; use original
+            api_get "$uuid/original" "$TMP_DIR/$uuid.orig" &&
+                magick "$TMP_DIR/$uuid.orig" "$thumb" &&
+                rm -f "$TMP_DIR/$uuid.orig"
+        fi
+    fi
+
+    if [[ ! -s "$thumb" ]]; then
+        echo "WARNING: could not load image $uuid"
         return 1
     fi
 
-    DASHED_DATE=$(echo "$DATE" | tr '_' '-')
-    echo -e "\n# ${DASHED_DATE}\n" >>"$JOURNAL_FILE"
+    feh --scale-down "$thumb" </dev/null 2>/dev/null &
+    PREVIEW_PID=$!
+}
 
-    START_SEARCH=$(date -d "$DASHED_DATE 00:00:00 $DAYS_RANGE days ago" -Is)
-    END_SEARCH=$(date -d "$DASHED_DATE 23:59:59 $DAYS_RANGE days" -Is)
+preview_video() {
+    local uuid=$1
+    local video="$TMP_DIR/$uuid.orig"
 
-    # Fetch images in the given date, +/- $DAYS_RANGE
-    RES=$(immich \
-        -sX POST "$IMMICH_ENDPOINT/search/metadata" \
-        -d "{
-          \"takenAfter\": \"${START_SEARCH}\",
-          \"takenBefore\": \"${END_SEARCH}\",
-          \"size\": 100
-        }" |
-        jq -r '.assets.items[] | "\(.id) \(.type) \(.originalFileName)"')
+    if [[ ! -s "$video" ]]; then
+        echo "(downloading video...)"
+        api_get "$uuid/original" "$video"
+    fi
 
-    echo "$RES" | while read -r UUID TYPE ORIGINAL_FILENAME; do
-        TEMP_FILE="/${TMP_DIR}/$UUID.orig"
-        echo "Downloading $UUID ($TYPE)"
+    mpv --loop --no-terminal "$video" </dev/null &>/dev/null &
+    PREVIEW_PID=$!
+}
 
-        # Download asset to TMP_DIR
-        immich \
-            -sX GET "$IMMICH_ENDPOINT/assets/$UUID/original" \
-            -o "$TEMP_FILE"
+close_preview() {
+    kill "$PREVIEW_PID" 2>/dev/null
+    wait "$PREVIEW_PID" 2>/dev/null
+}
 
-        # Preview image/video based on type
-        if [[ "$TYPE" == "IMAGE" ]]; then
-            feh --scale-down "$TEMP_FILE" &
+# --------------------------------------------------------------------------
+# Saving (background jobs; every write is a .partial + atomic rename, so
+# destinations either exist complete or not at all)
+# --------------------------------------------------------------------------
+
+track_save_job() {
+    BG_PIDS+=("$1")
+    SAVED_DESTS+=("$2")
+}
+
+# Download the original and convert it to png
+save_image_async() {
+    local uuid=$1 dest="$IMGS_FOLDER/$2.png"
+    local partial="$IMGS_FOLDER/.$2.png.partial"
+    (
+        api_get "$uuid/original" "$TMP_DIR/$uuid.orig" &&
+            magick "$TMP_DIR/$uuid.orig" "png:$partial" &&
+            mv "$partial" "$dest" &&
+            rm -f "$TMP_DIR/$uuid.orig"
+    ) &
+    track_save_job $! "$dest"
+}
+
+# Copy the (already prefetched and complete) original into place
+save_video_async() {
+    local uuid=$1 dest="$IMGS_FOLDER/$2"
+    local partial="$IMGS_FOLDER/.$2.partial"
+    local src="$TMP_DIR/$uuid.orig"
+    (
+        if [[ -s "$src" ]]; then
+            cp "$src" "$partial" && mv "$partial" "$dest"
         else
-            mpv --loop "$TEMP_FILE" &>/dev/null &
+            api_get "$uuid/original" "$partial" && mv "$partial" "$dest"
         fi
+    ) &
+    track_save_job $! "$dest"
+}
 
-        PREVIEW_PID=$!
+wait_for_save_jobs() {
+    ((${#BG_PIDS[@]} == 0)) && return 0
+    echo "Finishing ${#BG_PIDS[@]} background save(s)..."
+    wait "${BG_PIDS[@]}"
+}
 
-        echo -n "Action for $TYPE [y: save, n: next, N: skip remaining]: "
-        read -n 1 -r ADD_ASSET </dev/tty
-        echo ""
-
-        kill $PREVIEW_PID 2>/dev/null
-        wait $PREVIEW_PID 2>/dev/null
-
-        if [[ $ADD_ASSET == "N" ]]; then
-            echo "Skipping remaining assets..."
-            break
-        fi
-
-        # Relabel asset with date and custom label
-        if [[ $ADD_ASSET == "y" ]]; then
-            read -rp "Enter a label for the file: " LABEL </dev/tty
-
-            # Convert [example_label_name] to [Example Label Name], for default name
-            CLEAN_LABEL=$(
-                echo "$LABEL" |
-                    sed 's/[_-]/ /g' |
-                    awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1'
-            )
-
-            if [[ "$TYPE" == "IMAGE" ]]; then
-                # Convert images to pngs
-                magick "${TEMP_FILE}" "${JOURNAL_FOLDER}/imgs/${DATE}_${LABEL}.png"
-                rm "${TEMP_FILE}"
-                echo "![${CLEAN_LABEL}](./imgs/${DATE}_${LABEL}.png)" >>"$JOURNAL_FILE"
-            else
-                EXT="${ORIGINAL_FILENAME##*.}"
-                mv "${TEMP_FILE}" "${JOURNAL_FOLDER}/imgs/${DATE}_${LABEL}.${EXT}"
-                echo "![${CLEAN_LABEL}](./imgs/${DATE}_${LABEL}.${EXT})" >>"$JOURNAL_FILE"
-            fi
-        fi
+# Check every saved file actually made it; strip links for any that didn't
+verify_saved_files() {
+    local dest base
+    for dest in "${SAVED_DESTS[@]}"; do
+        [[ -s "$dest" ]] && continue
+        base=$(basename "$dest")
+        echo "WARNING: $base failed to download -- removing its link"
+        grep -vF "(./imgs/$base)" "$ENTRY_FILE" >"$ENTRY_FILE.new" &&
+            mv "$ENTRY_FILE.new" "$ENTRY_FILE"
     done
 }
 
-DEFAULT_DATE=$(date +"%Y_%m_%d")
-read -rep "Enter the date of entry: " -i "$DEFAULT_DATE" ENTRY_DATE
-ENTRY_DATE=${ENTRY_DATE:-$DEFAULT_DATE}
+# Interactive selection: preview each asset, ask keep/skip, queue saves and
+# buffer markdown links. Asset list is read on fd 3 so stdin stays attached
+# to the terminal for the prompts
+select_assets() {
+    local date=$1 assets=$2
+    local uuid type original_filename answer label ext filename
 
-download_from_immich "${ENTRY_DATE}"
+    while read -r -u3 uuid type original_filename; do
+        if [[ "$type" == "IMAGE" ]]; then
+            preview_image "$uuid"
+        else
+            preview_video "$uuid"
+        fi
 
-nvim "$JOURNAL_FILE" +"norm G"
+        echo -n "Action for $type [y: save, n: next, N: skip remaining]: "
+        read -n 1 -r answer
+        echo ""
+        close_preview
+
+        if [[ "$answer" == "N" ]]; then
+            echo "Skipping remaining assets..."
+            break
+        fi
+        [[ "$answer" != "y" ]] && continue
+
+        read -rp "Enter a label for the file: " label
+
+        if [[ "$type" == "IMAGE" ]]; then
+            filename="${date}_${label}.png"
+            save_image_async "$uuid" "${date}_${label}"
+        else
+            ext="${original_filename##*.}"
+            filename="${date}_${label}.${ext}"
+            save_video_async "$uuid" "$filename"
+        fi
+        echo "![$(title_case "$label")](./imgs/$filename)" >>"$ENTRY_FILE"
+    done 3<<<"$assets"
+}
+
+# Build the day's entry in the buffer: header, then selected asset links
+build_entry() {
+    local date=$1
+    local dashed_date="${date//_/-}"
+    local assets
+
+    echo -e "\n# ${dashed_date}\n" >>"$ENTRY_FILE"
+
+    assets=$(search_assets "$dashed_date")
+    if [[ -z "$assets" ]]; then
+        echo "No assets found for $dashed_date (+/- $DAYS_RANGE days)"
+        return 0
+    fi
+
+    prefetch_previews "$assets"
+    select_assets "$date" "$assets"
+}
+
+# Append the finished entry to the journal, the only write to journal.md
+commit_entry() {
+    [[ -s "$ENTRY_FILE" ]] && cat "$ENTRY_FILE" >>"$JOURNAL_FILE"
+}
+
+main() {
+    local opt entry_date default_date
+
+    while getopts "lod:h" opt; do
+        case "$opt" in
+        l) list_recent_entries && exit 0 ;;
+        o) open_journal ;;
+        d) DAYS_RANGE=$OPTARG ;;
+        h) usage && exit 0 ;;
+        *) usage && exit 1 ;;
+        esac
+    done
+
+    mkdir -p "$IMGS_FOLDER"
+
+    default_date=$(date +"%Y_%m_%d")
+    read -rep "Enter the date of entry: " -i "$default_date" entry_date
+    entry_date=${entry_date:-$default_date}
+
+    build_entry "$entry_date"
+    wait_for_save_jobs
+    verify_saved_files
+    commit_entry
+
+    nvim "$JOURNAL_FILE" +"norm G"
+}
+
+main "$@"
