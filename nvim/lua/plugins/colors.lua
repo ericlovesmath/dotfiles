@@ -1,10 +1,7 @@
 vim.pack.add({ "https://www.github.com/catgoose/nvim-colorizer.lua" })
 
 require("colorizer").setup({
-    css = { css = true },
-    "javascript",
-    "typescript",
-    "html",
+    filetypes = { "html", "javascript", "typescript", css = { css = true } },
 })
 
 local function lazy_colorscheme(pattern, repo, setup)
@@ -48,7 +45,6 @@ lazy_colorscheme("catppuccin*", "catppuccin/nvim", function()
             return {
                 SpellBad = { fg = colors.red }, -- spelling errors
                 SpellCap = { fg = colors.red }, -- capitalization errors
-                Conceal = { fg = colors.pink }, -- VimTeX conceal
             }
         end,
     })
@@ -69,6 +65,7 @@ lazy_colorscheme("sonokai", "sainnhe/sonokai", function() end)
 vim.api.nvim_create_autocmd("ColorScheme", {
     callback = function()
         vim.api.nvim_set_hl(0, "@markup.math.latex", { link = "Special" })
+        vim.api.nvim_set_hl(0, "Conceal", { fg = "#d19a66" }) -- VimTeX conceal
     end,
 })
 

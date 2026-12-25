@@ -1,6 +1,7 @@
 local o = vim.opt
 
 vim.g.tex_flavor = "latex"
+vim.g.vimtex_syntax_conceal = { math_super_sub = 0 }
 vim.g.mapleader = " "
 vim.g.maplocalleader = " "
 vim.o.nrformats = "blank"
@@ -67,7 +68,7 @@ autocmd("Filetype", {
 autocmd("TextYankPost", {
     group = augroup("YankHighlight"),
     callback = function()
-        vim.highlight.on_yank({ higroup = "IncSearch", timeout = "150" })
+        vim.hl.hl_op({ higroup = "IncSearch", timeout = 150 })
     end,
 })
 
