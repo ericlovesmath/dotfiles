@@ -77,19 +77,38 @@ in
     with pkgs;
     [
       gcc gnumake unrar qemu_kvm virt-manager
-      protonmail-bridge proton-vpn zotero libreoffice
-      gimp solaar everest-mons transmission_4
+      protonmail-bridge
+
+      # TODO: Unwrap when https://github.com/NixOS/nixpkgs/pull/607213 merges
+      (proton-vpn.overrideAttrs { dontCheckPythonMetadata = true; })
+
+      libreoffice
+      gimp
+
+      # TODO: Uncomment when https://github.com/NixOS/nixpkgs/pull/607160 merges
+      # solaar
+
+      # TODO: Unwrap when https://github.com/NixOS/nixpkgs/pull/607361 merges
+      (everest-mons.overrideAttrs { dontCheckPythonMetadata = true; })
+
+      transmission_4
       thunderbird-bin meslo-lgs-nf zathura
       tesseract libqalculate copyq feh
       awww rofi mako grim slurp hypridle kanshi foot
       networkmanager bluez bluez-tools blueman pavucontrol
-      godot_4 tigervnc cryptomator emacs-pgtk aseprite
+      godot_4 tigervnc cryptomator emacs-pgtk
+      bubblewrap socat
+
+      # TODO: Uncomment on zotero 11.0.0, nix eval --raw "github:NixOS/nixpkgs/master#zotero.version"
+      # zotero
+
+      # aseprite
     ] ++
     (map config.lib.nixGL.wrap [
       waybar obs-studio slack steam spotify mpv
       signal-desktop webcord-vencord alacritty telegram-desktop
       wezterm reaper jellyfin-media-player
-      lunar-client obsidian bluebubbles
+      lunar-client obsidian bluebubbles bluejay
     ]);
 
   # services.ollama = {
@@ -152,37 +171,22 @@ in
       };
 
       settings = {
+        # TODO: Investigate these
         # https://wiki.archlinux.org/title/Firefox#Hardware_video_acceleration
         "layers.acceleration.force-enabled" = true;
         "media.ffmpeg.vaapi.enabled" = true;
         "gfx.webrender.all" = true;
         "webgl.force-enabled" = true;
         "media.hardware-video-decoding.force-enabled" = true;
-
-        # LibreWolf specific
-        # "toolkit.legacyUserProfileCustomizations.stylesheets" = true
-        # "privacy.clearOnShutdown.history" = false;
       };
     };
 
-    # policies = {
-    #   Containers = {
-    #     Default = [
-    #      {
-    #        name = "YouTube";
-    #        icon = "circle";
-    #        color = "red";
-    #      }
-    #    ];
-    #   };
-    #   ContainersAutoAssign = {
-    #     "youtube.com" = "YouTube";
-    #   };
-    # };
+    # TODO: Firefox Containers
 
     policies.ExtensionSettings = mkFirefoxAddons [
       { name = "ublock-origin";                  id = "uBlock0@raymondhill.net";                private = true; }
       { name = "bitwarden-password-manager";     id = "{446900e4-71c2-419f-a6a7-df9c091e268b}"; private = true; }
+      { name = "vimium-ff";                      id = "{d7742d87-e61d-4b78-b8a1-b469842139fa}"; private = true; }
       { name = "darkreader";                     id = "addon@darkreader.org"; }
       { name = "auto-tab-discard";               id = "{c2c003ee-bd69-42a2-b0e9-6f34222cb046}"; }
       { name = "kagi-privacy-pass";              id = "privacypass@kagi.com"; }
