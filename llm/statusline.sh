@@ -5,7 +5,7 @@
 input=$(cat)
 
 model=$(echo "$input" | jq -r '.model.display_name // "unknown model"')
-effort=$(echo "$input" | jq -r '.output_style.name // empty')
+effort=$(echo "$input" | jq -r '.effort.level // empty')
 used_pct=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
 
 five_pct=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
@@ -19,7 +19,7 @@ parts=()
 # Model
 parts+=("$model")
 
-# Effort/output style
+# Effort
 if [ -n "$effort" ]; then
   parts+=("effort:$effort")
 fi

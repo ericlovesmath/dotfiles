@@ -1,17 +1,13 @@
-{ config, pkgs, lib, ... }:
+{ config, pkgs, ... }:
 
 let
   # Allows neovim to write to folder as well, like lazy.lock
   mkSymlink =
     link: config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/dotfiles/${link}";
-  oxcamlMarketplace = pkgs.fetchFromGitHub {
-    owner = "avsm";
-    repo = "ocaml-claude-marketplace";
-    rev = "258d5756b0cc0af6f2bfe996daba334056a6c523";
-    hash = "sha256-pJfahf0oHSvG50wuVojhkXqoaY6w+AsGYrCg3IL/qSA=";
-  };
 in
 {
+  imports = [ ./llm.nix ];
+
   programs.home-manager.enable = true;
   home.username = "ericlee";
   home.enableNixpkgsReleaseCheck = false;
@@ -137,101 +133,6 @@ in
       ".." = "cd ./..";
       "..." = "cd ./../..";
       "...." = "cd ./../../..";
-    };
-  };
-
-  programs.claude-code = {
-    enable = true;
-    enableMcpIntegration = false;
-    context = ../llm/global.md;
-    skills = {
-      ocaml = ../llm/ocaml.md;
-      simpl = ../llm/simpl.md;
-      planner = ../llm/planner.md;
-      oxcaml = "${oxcamlMarketplace}/plugins/ocaml-dev/skills/oxcaml";
-    };
-    settings = {
-      model = "opus";
-      disableBundledSkills = true;
-      skipDangerousModePermissionPrompt = true;
-      showClearContextOnPlanAccept = true;
-      tui = "fullscreen";
-      theme = "dark";
-      statusLine = {
-        type = "command";
-        command = lib.getExe (
-          pkgs.writeShellApplication {
-            name = "claude-statusline";
-            runtimeInputs = [
-              pkgs.jq
-              pkgs.coreutils
-            ];
-            text = builtins.readFile ../llm/statusline.sh;
-          }
-        );
-      };
-      attribution = {
-        commit = "";
-        pr = "";
-      };
-      env = {
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = "1";
-        DISABLE_FEEDBACK_COMMAND = "1";
-        CLAUDE_CODE_ATTRIBUTION_HEADER = "0";
-      };
-      autoCompactWindow = 1000000;
-      cleanupPeriodDays = 7;
-      skipWebFetchPreflight = true;
-      syncClaudeAiSkills = false;
-      syncClaudeAiPlugins = false;
-      disableRemoteControl = true;
-      disableDeepLinkRegistration = true;
-      sandbox = {
-        enabled = true;
-        autoAllowBashIfSandboxed = true;
-        allowUnsandboxedCommands = false;
-        failIfUnavailable = true;
-        excludedCommands = [ "docker" ];
-      };
-      permissions = {
-        blockWritesOutsideWorkingDirectories = true;
-        deny = [
-          "Read(./.env)"
-          "Read(./.env.*)"
-          "Read(**/secrets/**)"
-          "Read(~/.ssh/**)"
-          "Read(~/.aws/**)"
-          "Read(~/.config/gh/**)"
-          "Read(~/.claude/.credentials.json)"
-          "Bash(sudo:*)"
-          "Bash(git push --force:*)"
-          "Bash(git reset --hard:*)"
-        ];
-      };
-    };
-  };
-
-  programs.pi-coding-agent = {
-    enable = true;
-    context = ../llm/global.md;
-
-    settings = {
-      skills = [ "~/.claude/skills" ];
-      theme = "dark";
-      defaultProvider = "fireworks";
-      defaultModel = "accounts/fireworks/models/glm-5p2";
-      defaultThinkingLevel = "medium";
-      retry = {
-        enabled = true;
-        maxRetries = 3;
-      };
-      packages = [
-        "npm:pi-render-cache"
-        "npm:@juicesharp/rpiv-ask-user-question"
-        # "npm:@tintinweb/pi-subagents"
-        # "npm:pi-web-access"
-      ];
     };
   };
 }
