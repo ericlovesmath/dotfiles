@@ -30,10 +30,7 @@ in
     pyright haskell-language-server clojure-lsp clang-tools
     rust-analyzer svelte-language-server typescript-language-server
     lua-language-server vscode-langservers-extracted
-    bash-language-server shellcheck tex-fmt
-
-    # TODO: Add back when https://nixpk.gs/pr-tracker.html?pr=606829 hits unstable
-    # nixd
+    bash-language-server shellcheck tex-fmt nixd
 
     # Linters and Formatters
     clj-kondo eslint_d prettierd asmfmt shfmt stylua ormolu

@@ -88,10 +88,7 @@ in
       # TODO: Uncomment when https://github.com/NixOS/nixpkgs/pull/607160 merges
       # solaar
 
-      # TODO: Unwrap when https://github.com/NixOS/nixpkgs/pull/607361 merges
-      (everest-mons.overrideAttrs { dontCheckPythonMetadata = true; })
-
-      transmission_4
+      everest-mons transmission_4
       thunderbird-bin meslo-lgs-nf zathura
       tesseract libqalculate copyq feh
       awww rofi mako grim slurp hypridle kanshi foot
@@ -145,6 +142,7 @@ in
     config.global.hide_env_diff = true;
   };
 
+  # TODO: Dedup firefox config in fedora and darwin
   programs.firefox = {
     enable = true;
     package = (config.lib.nixGL.wrap pkgs.firefox);
